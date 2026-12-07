@@ -13,11 +13,11 @@ import { btn, esc, fmtPrice, kb, todayJalali, truncate, webAppBtn } from "../tel
 
 const WELCOME =
   "🍱 <b>ربات تغذیهٔ امیرکبیر</b>\n\n" +
-  "/app — اپلیکیشن گرافیکی (هفته‌ها، کارت غذا، رزرو)\n" +
+  "/app — اپلیکیشن گرافیکی (ورود امن، هفته‌ها، رزرو)\n" +
   "/menu — منوی سلف‌ها\n" +
   "/reserve — رزرو یا لغو یک وعده\n" +
-  "/login — ورود به حساب\n\n" +
-  "برای شروع با /login وارد شو یا /app را باز کن.";
+  "/login — ورود امن به حساب\n\n" +
+  "برای شروع اپلیکیشن را باز کن و وارد شو:";
 
 const MEAL_LABELS: Record<MealType, string> = {
   lunch: "ناهار",
@@ -25,11 +25,25 @@ const MEAL_LABELS: Record<MealType, string> = {
   breakfast: "صبحانه",
 };
 
-const mainMenu = () =>
+const mainMenu = (appUrl: string) =>
   kb([
+    [webAppBtn("📱 باز کردن اپلیکیشن تغذیه", appUrl)],
     [btn("🍱 منو", "menu"), btn("📝 رزرو", "reserve")],
-    [btn("🔑 ورود", "login")],
+    [btn("🔐 ورود امن", "login")],
   ]);
+
+const loginKeyboard = (appUrl: string) =>
+  kb([[webAppBtn("🔐 ورود امن در اپلیکیشن", appUrl)]]);
+
+async function sendLoginPrompt(tg: Telegram, chatId: number, appUrl: string): Promise<void> {
+  await tg.sendMessage(
+    chatId,
+    "🔐 <b>ورود امن به سامانهٔ تغذیه</b>\n\n" +
+      "برای حفظ امنیت حساب دانشجویی، نام کاربری و رمز عبور داخل چت دریافت نمی‌شود.\n" +
+      "دکمهٔ زیر را بزن تا فرم ورود امن باز شود:",
+    { reply_markup: loginKeyboard(appUrl) },
+  );
+}
 
 export async function handleUpdate(env: Env, update: Update): Promise<void> {
   const message = update.message ?? update.edited_message;
@@ -50,7 +64,7 @@ export async function handleUpdate(env: Env, update: Update): Promise<void> {
 
   if (callback) {
     await tg.answerCallback(callback.id).catch(() => {});
-    await onCallback(store, tg, chatId, callback);
+    await onCallback(env, store, tg, chatId, callback);
     return;
   }
 
@@ -61,7 +75,7 @@ export async function handleUpdate(env: Env, update: Update): Promise<void> {
     await onCommand(env, store, tg, chatId, text);
     return;
   }
-  await onText(store, tg, chatId, message.message_id, text);
+  await onText(env, store, tg, chatId);
 }
 
 async function onCommand(
@@ -76,13 +90,13 @@ async function onCommand(
   switch (command) {
     case "/start":
     case "/help":
-      // A stale login prompt would otherwise treat the next message as a password.
       await store.delete("login_step", "login_username");
-      await tg.sendMessage(chatId, WELCOME, { reply_markup: mainMenu() });
+      await tg.sendMessage(chatId, WELCOME, { reply_markup: mainMenu(env.APP_URL) });
       return;
 
     case "/login":
-      await askUsername(store, tg, chatId);
+      await store.delete("login_step", "login_username");
+      await sendLoginPrompt(tg, chatId, env.APP_URL);
       return;
 
     case "/logout":
@@ -90,16 +104,17 @@ async function onCommand(
         "aut_credentials",
         "aut_session",
         "person_group_id",
+        "aut_logged_in_at",
         "login_step",
         "login_username",
         "pending_options",
         "pending_action",
       );
-      await tg.sendMessage(chatId, "از حساب خارج شدی و اطلاعات ذخیره‌شده پاک شد.");
+      await tg.sendMessage(chatId, "از حساب خارج شدی و تمام اطلاعات ذخیره‌شده پاک شد.");
       return;
 
     case "/menu":
-      await showMenu(store, tg, chatId);
+      await showMenu(env.APP_URL, store, tg, chatId);
       return;
 
     case "/app":
@@ -109,7 +124,7 @@ async function onCommand(
       return;
 
     case "/reserve":
-      await showRestaurants(store, tg, chatId);
+      await showRestaurants(env.APP_URL, store, tg, chatId);
       return;
 
     default:
@@ -118,6 +133,7 @@ async function onCommand(
 }
 
 async function onCallback(
+  env: Env,
   store: Store,
   tg: Telegram,
   chatId: number,
@@ -125,87 +141,26 @@ async function onCallback(
 ): Promise<void> {
   const data = callback.data ?? "";
 
-  if (data === "login") return askUsername(store, tg, chatId);
-  if (data === "menu") return showMenu(store, tg, chatId);
-  if (data === "reserve") return showRestaurants(store, tg, chatId);
+  if (data === "login") return sendLoginPrompt(tg, chatId, env.APP_URL);
+  if (data === "menu") return showMenu(env.APP_URL, store, tg, chatId);
+  if (data === "reserve") return showRestaurants(env.APP_URL, store, tg, chatId);
   if (data === "x") {
     await store.delete("pending_action");
     await tg.sendMessage(chatId, "لغو شد.");
     return;
   }
-  if (data === "c") return confirmAction(store, tg, chatId);
-  if (data.startsWith("r:")) return showRestaurantOptions(store, tg, chatId, Number(data.slice(2)));
+  if (data === "c") return confirmAction(env.APP_URL, store, tg, chatId);
+  if (data.startsWith("r:")) return showRestaurantOptions(env.APP_URL, store, tg, chatId, Number(data.slice(2)));
   if (data.startsWith("o:")) return chooseOption(store, tg, chatId, Number(data.slice(2)));
 
   await tg.answerCallback(callback.id, "این دکمه دیگر فعال نیست.", true).catch(() => {});
 }
 
-async function askUsername(store: Store, tg: Telegram, chatId: number): Promise<void> {
-  await store.set("login_step", "username");
-  await store.delete("login_username");
-  await tg.sendMessage(
-    chatId,
-    "شمارهٔ دانشجویی (نام کاربری سامانه) را بفرست:\n" +
-      "<i>برای انصراف /cancel را بزن. پیام‌های این مرحله بعد از خواندن پاک می‌شوند.</i>",
-  );
-}
-
-async function onText(
-  store: Store,
-  tg: Telegram,
-  chatId: number,
-  messageId: number,
-  text: string,
-): Promise<void> {
-  if (text === "/cancel") {
-    await store.delete("login_step", "login_username");
-    await tg.sendMessage(chatId, "لغو شد.");
-    return;
-  }
-
-  const step = await store.get("login_step");
-  if (step === "username") {
-    await deleteQuiet(tg, chatId, messageId);
-    await store.set("login_username", text);
-    await store.set("login_step", "password");
-    await tg.sendMessage(chatId, "رمز عبور را بفرست. پیام بلافاصله پاک می‌شود.");
-    return;
-  }
-
-  if (step === "password") {
-    await deleteQuiet(tg, chatId, messageId);
-    const username = (await store.get("login_username")) ?? "";
-    await store.delete("login_step", "login_username");
-    await login(store, tg, chatId, username, text);
-    return;
-  }
-
-  await tg.sendMessage(chatId, "برای دیدن منو /menu را بزن.", { reply_markup: mainMenu() });
-}
-
-async function login(
-  store: Store,
-  tg: Telegram,
-  chatId: number,
-  username: string,
-  password: string,
-): Promise<void> {
-  const client = new FoodClient();
-  try {
-    await client.login(username, password);
-    const personGroupId = await client.getPersonGroupId();
-
-    await store.setCredentials({ username, password });
-    await store.setSession(client.jar.serialize());
-    await store.set("person_group_id", personGroupId);
-
-    await tg.sendMessage(chatId, "✅ ورود موفق بود. حالا /menu را بزن.", {
-      reply_markup: mainMenu(),
-    });
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    await tg.sendMessage(chatId, `❌ ورود ناموفق: ${esc(reason)}`);
-  }
+async function onText(env: Env, store: Store, tg: Telegram, chatId: number): Promise<void> {
+  await store.delete("login_step", "login_username");
+  await tg.sendMessage(chatId, "برای ورود یا دیدن منو از دکمه‌های زیر استفاده کن:", {
+    reply_markup: mainMenu(env.APP_URL),
+  });
 }
 
 /** Rebuild a client from the stored cookie and make sure personGroupId is known. */
@@ -227,10 +182,10 @@ async function openClient(
   return { client, personGroupId };
 }
 
-async function showMenu(store: Store, tg: Telegram, chatId: number): Promise<void> {
+async function showMenu(appUrl: string, store: Store, tg: Telegram, chatId: number): Promise<void> {
   const opened = await openClient(store);
   if (!opened) {
-    await tg.sendMessage(chatId, "اول باید وارد شوی. /login را بزن.");
+    await sendLoginPrompt(tg, chatId, appUrl);
     return;
   }
   const { client, personGroupId } = opened;
@@ -261,7 +216,7 @@ async function showMenu(store: Store, tg: Telegram, chatId: number): Promise<voi
 
     if (!target) {
       await tg.sendMessage(chatId, `برای این هفته (${esc(today)}) غذایی در سلف‌ها پیدا نشد.`, {
-        reply_markup: mainMenu(),
+        reply_markup: mainMenu(appUrl),
       });
       return;
     }
@@ -288,7 +243,7 @@ async function showMenu(store: Store, tg: Telegram, chatId: number): Promise<voi
 
     if (found === 0) {
       await tg.sendMessage(chatId, `برای ${esc(target)} غذایی پیدا نشد.`, {
-        reply_markup: mainMenu(),
+        reply_markup: mainMenu(appUrl),
       });
       return;
     }
@@ -296,17 +251,22 @@ async function showMenu(store: Store, tg: Telegram, chatId: number): Promise<voi
     const heading = target === today ? "منوی امروز" : "نزدیک‌ترین روز با غذا";
     const creditLine = credit !== null ? `\n💳 اعتبار: ${fmtPrice(credit)}` : "";
     const text = `🗓 ${heading} — ${esc(target)}${creditLine}\n${lines.join("\n")}`;
-    await tg.sendMessage(chatId, truncate(text), { reply_markup: mainMenu() });
+    await tg.sendMessage(chatId, truncate(text), { reply_markup: mainMenu(appUrl) });
     await store.setSession(client.jar.serialize());
   } catch (error) {
-    await reportError(tg, chatId, "خواندن منو", error);
+    await reportError(tg, chatId, "خواندن منو", error, appUrl);
   }
 }
 
-async function showRestaurants(store: Store, tg: Telegram, chatId: number): Promise<void> {
+async function showRestaurants(
+  appUrl: string,
+  store: Store,
+  tg: Telegram,
+  chatId: number,
+): Promise<void> {
   const opened = await openClient(store);
   if (!opened) {
-    await tg.sendMessage(chatId, "اول باید وارد شوی. /login را بزن.");
+    await sendLoginPrompt(tg, chatId, appUrl);
     return;
   }
 
@@ -315,11 +275,12 @@ async function showRestaurants(store: Store, tg: Telegram, chatId: number): Prom
     const rows = restaurants.map((restaurant) => [btn(restaurant.name, `r:${restaurant.id}`)]);
     await tg.sendMessage(chatId, "کدام سلف را می‌خواهی؟", { reply_markup: kb(rows) });
   } catch (error) {
-    await reportError(tg, chatId, "دریافت سلف‌ها", error);
+    await reportError(tg, chatId, "دریافت سلف‌ها", error, appUrl);
   }
 }
 
 async function showRestaurantOptions(
+  appUrl: string,
   store: Store,
   tg: Telegram,
   chatId: number,
@@ -327,7 +288,7 @@ async function showRestaurantOptions(
 ): Promise<void> {
   const opened = await openClient(store);
   if (!opened) {
-    await tg.sendMessage(chatId, "اول باید وارد شوی. /login را بزن.");
+    await sendLoginPrompt(tg, chatId, appUrl);
     return;
   }
 
@@ -425,7 +386,12 @@ async function chooseOption(
   );
 }
 
-async function confirmAction(store: Store, tg: Telegram, chatId: number): Promise<void> {
+async function confirmAction(
+  appUrl: string,
+  store: Store,
+  tg: Telegram,
+  chatId: number,
+): Promise<void> {
   const action = await store.get("pending_action");
   if (!action) {
     await tg.sendMessage(chatId, "چیزی برای تأیید پیدا نشد.");
@@ -434,7 +400,7 @@ async function confirmAction(store: Store, tg: Telegram, chatId: number): Promis
 
   const opened = await openClient(store);
   if (!opened) {
-    await tg.sendMessage(chatId, "نشست منقضی شده. /login را بزن.");
+    await sendLoginPrompt(tg, chatId, appUrl);
     return;
   }
 
@@ -461,13 +427,13 @@ async function confirmAction(store: Store, tg: Telegram, chatId: number): Promis
         chatId,
         `✅ ${verb} «${esc(action.name)}» برای ${esc(action.date)} ثبت شد.` +
           `\n💳 اعتبار: ${fmtPrice(page.credit)}`,
-        { reply_markup: mainMenu() },
+        { reply_markup: mainMenu(appUrl) },
       );
     }
 
     await store.setSession(opened.client.jar.serialize());
   } catch (error) {
-    await reportError(tg, chatId, "ثبت درخواست", error);
+    await reportError(tg, chatId, "ثبت درخواست", error, appUrl);
   } finally {
     await store.delete("pending_action", "pending_options");
   }
@@ -478,15 +444,13 @@ async function reportError(
   chatId: number,
   what: string,
   error: unknown,
+  appUrl?: string,
 ): Promise<void> {
   const reason = error instanceof Error ? error.message : String(error);
   await tg.sendMessage(
     chatId,
     `❌ ${what} ناموفق بود: ${esc(reason)}\n` +
-      "اگر نشست منقضی شده، دوباره /login را بزن.",
+      "اگر نشست منقضی شده، از دکمهٔ زیر دوباره وارد شو.",
+    appUrl ? { reply_markup: loginKeyboard(appUrl) } : undefined,
   );
-}
-
-async function deleteQuiet(tg: Telegram, chatId: number, messageId: number): Promise<void> {
-  await tg.deleteMessage(chatId, messageId).catch(() => {});
 }

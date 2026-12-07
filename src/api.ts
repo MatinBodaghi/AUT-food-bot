@@ -106,20 +106,70 @@ async function authenticate(request: Request, env: Env): Promise<{ store: Store;
   return { store, user };
 }
 
-/** Restore the AUT session; throws 401 when the user has to log in again. */
+/** Log in again using saved credentials when the session is missing or expired. */
+async function relogin(store: Store): Promise<Session> {
+  const credentials = await store.getCredentials();
+  if (!credentials) {
+    await store.delete("aut_session");
+    throw new ApiError(401, "برای ادامه دوباره وارد شو", "login_required");
+  }
+
+  const client = new FoodClient();
+  try {
+    await client.login(credentials.username, credentials.password);
+  } catch (error) {
+    throw new ApiError(
+      401,
+      error instanceof Error ? `تمدید خودکار ورود ناموفق بود: ${error.message}` : "نیاز به ورود مجدد",
+      "login_required",
+    );
+  }
+
+  const personGroupId = await client.getPersonGroupId();
+  await store.setSession(client.jar.serialize());
+  await store.set("person_group_id", personGroupId);
+  await store.set("aut_logged_in_at", Math.floor(Date.now() / 1000));
+  return { store, client, personGroupId };
+}
+
+/** Restore the AUT session, or auto-relogin when encrypted credentials exist. */
 async function withSession(store: Store): Promise<Session> {
   const serialized = await store.getSession();
-  if (!serialized) throw new ApiError(401, "login required", "login_required");
+  if (!serialized) return relogin(store);
 
   const client = new FoodClient();
   client.jar.deserialize(serialized);
 
   let personGroupId = await store.get("person_group_id");
   if (!personGroupId) {
-    personGroupId = await client.getPersonGroupId();
-    await store.set("person_group_id", personGroupId);
+    try {
+      personGroupId = await client.getPersonGroupId();
+      await store.set("person_group_id", personGroupId);
+    } catch {
+      return relogin(store);
+    }
   }
   return { store, client, personGroupId };
+}
+
+function looksLikeSessionError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return /login|cas|unauthorized|session|401|302|personGroupId/i.test(error.message);
+}
+
+/** Run an authenticated AUT call, retrying once via relogin if the cookie expired. */
+async function withFreshSession<T>(
+  store: Store,
+  fn: (session: Session) => Promise<T>,
+): Promise<T> {
+  const session = await withSession(store);
+  try {
+    return await fn(session);
+  } catch (error) {
+    if (!looksLikeSessionError(error)) throw error;
+    const fresh = await relogin(store);
+    return fn(fresh);
+  }
 }
 
 function weekOf(value: string | null): Week {
@@ -201,46 +251,70 @@ export async function handleApi(request: Request, env: Env): Promise<Response> {
     const { store, user } = await authenticate(request, env);
 
     if (request.method === "GET" && path === "/api/me") {
-      const session = await store.getSession().catch(() => null);
+      const [session, hasCreds, personGroupId, loggedInAt] = await Promise.all([
+        store.getSession().catch(() => null),
+        store.get("aut_credentials").then(Boolean).catch(() => false),
+        store.get("person_group_id"),
+        store.get("aut_logged_in_at"),
+      ]);
       return json({
         user: { id: user.id, name: user.first_name, username: user.username },
-        loggedIn: Boolean(session),
-        personGroupId: (await store.get("person_group_id")) ?? null,
+        loggedIn: Boolean(session) || hasCreds,
+        hasCredentials: hasCreds,
+        loggedInAt: loggedInAt ?? null,
+        personGroupId: personGroupId ?? null,
       });
     }
 
     if (request.method === "POST" && path === "/api/login") {
-      const body = (await request.json()) as { username?: string; password?: string };
+      const body = (await request.json()) as {
+        username?: string;
+        password?: string;
+        remember?: boolean;
+      };
       const username = body.username?.trim();
       const password = body.password ?? "";
-      if (!username || !password) throw new ApiError(400, "نام کاربری و رمز لازم است");
+      const remember = body.remember === true;
+      if (!username || !password) {
+        throw new ApiError(400, "شماره دانشجویی و رمز عبور لازم است");
+      }
 
       const client = new FoodClient();
       try {
         await client.login(username, password);
       } catch (error) {
-        throw new ApiError(400, error instanceof Error ? error.message : "ورود ناموفق");
+        throw new ApiError(400, error instanceof Error ? error.message : "ورود ناموفق بود");
       }
 
       const personGroupId = await client.getPersonGroupId();
-      await store.setCredentials({ username, password });
+      if (remember) {
+        await store.setCredentials({ username, password });
+      } else {
+        await store.delete("aut_credentials");
+        await store.set("aut_logged_in_at", Math.floor(Date.now() / 1000));
+      }
       await store.setSession(client.jar.serialize());
       await store.set("person_group_id", personGroupId);
-      return json({ ok: true, personGroupId });
+      return json({ ok: true, personGroupId, hasCredentials: remember });
+    }
+
+    if (request.method === "POST" && path === "/api/credentials/clear") {
+      await store.delete("aut_credentials");
+      return json({ ok: true, hasCredentials: false });
     }
 
     if (request.method === "POST" && path === "/api/logout") {
-      await store.delete("aut_credentials", "aut_session", "person_group_id");
+      await store.delete("aut_credentials", "aut_session", "person_group_id", "aut_logged_in_at");
       return json({ ok: true });
     }
 
     // Everything below needs a valid AUT session.
-    const { client, personGroupId } = await withSession(store);
-
     if (request.method === "GET" && path === "/api/restaurants") {
-      const restaurants = await client.getRestaurants(personGroupId);
-      await store.setSession(client.jar.serialize());
-      return json({ restaurants, personGroupId });
+      return await withFreshSession(store, async ({ client, personGroupId }) => {
+        const restaurants = await client.getRestaurants(personGroupId);
+        await store.setSession(client.jar.serialize());
+        return json({ restaurants, personGroupId });
+      });
     }
 
     if (request.method === "GET" && path === "/api/menu") {
@@ -248,20 +322,22 @@ export async function handleApi(request: Request, env: Env): Promise<Response> {
       if (!Number.isInteger(restId) || restId <= 0) throw new ApiError(400, "restId لازم است");
 
       const week = weekOf(url.searchParams.get("week"));
-      const pages = await collectWeekPages(client, personGroupId, restId);
-      if (pages.length === 0) throw new ApiError(502, "صفحهٔ رزرو از سامانه دریافت نشد");
+      return await withFreshSession(store, async ({ client, personGroupId }) => {
+        const pages = await collectWeekPages(client, personGroupId, restId);
+        if (pages.length === 0) throw new ApiError(502, "صفحهٔ رزرو از سامانه دریافت نشد");
 
-      const baseIndex = currentIndex(pages, todayJalali());
-      const offset = week === "pre" ? -1 : week === "next" ? 1 : 0;
-      const index = baseIndex + offset;
-      const page = pages[Math.min(Math.max(index, 0), pages.length - 1)]!;
+        const baseIndex = currentIndex(pages, todayJalali());
+        const offset = week === "pre" ? -1 : week === "next" ? 1 : 0;
+        const index = baseIndex + offset;
+        const page = pages[Math.min(Math.max(index, 0), pages.length - 1)]!;
 
-      await store.setSession(client.jar.serialize());
-      return json({
-        week,
-        available: index >= 0 && index < pages.length,
-        range: { start: page.days[0]!.date, end: lastDate(page) },
-        ...serializePage(page),
+        await store.setSession(client.jar.serialize());
+        return json({
+          week,
+          available: index >= 0 && index < pages.length,
+          range: { start: page.days[0]!.date, end: lastDate(page) },
+          ...serializePage(page),
+        });
       });
     }
 
@@ -279,38 +355,40 @@ export async function handleApi(request: Request, env: Env): Promise<Response> {
         throw new ApiError(400, "درخواست ناقص است");
       }
 
-      // Re-read the pages: the uuid inside DataId changes on every render, so the
-      // payload must be built from fresh HTML, never from the client's copy.
-      const pages = await collectWeekPages(client, personGroupId, restId);
-      const page = pages.find((candidate) =>
-        candidate.days.some((day) => day.date === body.date),
-      );
-      const day = page?.days.find((candidate) => candidate.date === body.date);
-      const option = day?.meals
-        .flatMap((meal) => meal.options)
-        .find((candidate) => candidate.dataId.split("---")[0] === body.baseId);
+      return await withFreshSession(store, async ({ client, personGroupId }) => {
+        // Re-read the pages: the uuid inside DataId changes on every render, so the
+        // payload must be built from fresh HTML, never from the client's copy.
+        const pages = await collectWeekPages(client, personGroupId, restId);
+        const page = pages.find((candidate) =>
+          candidate.days.some((day) => day.date === body.date),
+        );
+        const day = page?.days.find((candidate) => candidate.date === body.date);
+        const option = day?.meals
+          .flatMap((meal) => meal.options)
+          .find((candidate) => candidate.dataId.split("---")[0] === body.baseId);
 
-      if (!option) throw new ApiError(409, "این وعده دیگر در دسترس نیست");
-      if (!option.selectable) throw new ApiError(409, "این وعده قابل تغییر نیست");
+        if (!option) throw new ApiError(409, "این وعده دیگر در دسترس نیست");
+        if (!option.selectable) throw new ApiError(409, "این وعده قابل تغییر نیست");
 
-      const dataId = buildDataId(option, action);
-      await client.submitReserve(personGroupId, restId, [dataId]);
+        const dataId = buildDataId(option, action);
+        await client.submitReserve(personGroupId, restId, [dataId]);
 
-      const afterPages = await collectWeekPages(client, personGroupId, restId);
-      const afterPage = afterPages.find((candidate) =>
-        candidate.days.some((candidateDay) => candidateDay.date === body.date),
-      );
-      const afterDay = afterPage?.days.find((candidate) => candidate.date === body.date);
-      const afterOption = afterDay?.meals
-        .flatMap((meal) => meal.options)
-        .find((candidate) => candidate.dataId.split("---")[0] === body.baseId);
+        const afterPages = await collectWeekPages(client, personGroupId, restId);
+        const afterPage = afterPages.find((candidate) =>
+          candidate.days.some((candidateDay) => candidateDay.date === body.date),
+        );
+        const afterDay = afterPage?.days.find((candidate) => candidate.date === body.date);
+        const afterOption = afterDay?.meals
+          .flatMap((meal) => meal.options)
+          .find((candidate) => candidate.dataId.split("---")[0] === body.baseId);
 
-      await store.setSession(client.jar.serialize());
-      const expected = action === "reserve";
-      return json({
-        ok: true,
-        verified: afterOption ? afterOption.reserved === expected : false,
-        credit: afterPage?.credit ?? page?.credit ?? null,
+        await store.setSession(client.jar.serialize());
+        const expected = action === "reserve";
+        return json({
+          ok: true,
+          verified: afterOption ? afterOption.reserved === expected : false,
+          credit: afterPage?.credit ?? page?.credit ?? null,
+        });
       });
     }
 
